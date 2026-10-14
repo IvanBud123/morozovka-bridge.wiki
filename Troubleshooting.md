@@ -2,471 +2,190 @@
 
 Что делать, если что-то не работает.
 
-## Быстрая навигация
+## Мост снаружи не работает, но всё «есть»
 
-- [Пинг не идёт](#пинг-не-идёт)
-- [VPN не поднимается](#vpn-не-поднимается)
-- [socat не запускается](#socat-не-запускается)
-- [Nginx отдаёт 502](#nginx-отдаёт-502)
-- [Внешний порт закрыт](#внешний-порт-закрыт)
-- [Сервис не отвечает](#сервис-не-отвечает)
-- [Веб-морда не стартует](#веб-морда-не-стартует)
-- [Забыл пароль админа](#забыл-пароль-админа)
-- [Ошибки Python](#ошибки-python)
+Диагностика по шагам.
 
-## Пинг не идёт
-
-### Симптом
-
-```
-$ ping 192.168.50.2
-From 192.168.50.1 icmp_seq=1 Destination Host Unreachable
-```
-
-или
-
-```
-$ ping 192.168.50.1
-ping: connect: Сеть недоступна
-```
-
-### Причины и решения
-
-**1. Опечатка в IP.**
-
-Проверь, что ты пингуешь `192.168.50.2`, а не `192.160.50.2` или
-`192.168.5.2`. Это самая частая причина.
+### Шаг 1. Проверить с домашнего ПК
 
 ```bash
-ip a  # посмотри свой IP, чтобы понять подсеть
+curl -I http://31.128.43.79:<external_port>/
+# или
+nc -zv 31.128.43.79 <external_port>
 ```
 
-**2. Неправильная подсеть.**
+Результаты:
 
-Если твой IP `192.168.50.1/24`, а пингуешь `192.168.5.2` — не в той
-подсети. Должны совпадать первые три октета.
+- `Connection refused` — порт закрыт firewall'ом или DNAT отсутствует.
+- `Timed out` — трафик уходит в никуда, DNAT есть, но цель недоступна.
 
-**3. Кабель.**
-
-Замени патч-корд. Возьми заведомо рабочий.
-
-**4. Порт на коммутаторе.**
-
-Попробуй другой порт. На TP-Link на порту должно гореть **два**
-светодиода — линк и скорость 1000 Мбит/с. Если горит один —
-скорость 100 Мбит/с, вероятно проблема с кабелем.
-
-**5. USB-Ethernet адаптер.**
-
-Если ты используешь USB-свисток для Ethernet — выкинь его. В Linux
-они глючат. Используй встроенный Ethernet.
-
-**6. Конфликт с роутером вуза.**
-
-Отключи роутер (порт 1 на коммутаторе) на время диагностики. Если
-пинг заработал — роутер раздаёт IP в твоей подсети или имеет свой
-IP, конфликтующий с Малинкой.
-
-**7. Firewall.**
-
-На сервере, до которого пингуешь, отключи фильтрацию ICMP:
+### Шаг 2. Проверить DNAT на внешнем сервере
 
 ```bash
-sudo iptables -P INPUT ACCEPT
-sudo iptables -F
+iptables -t nat -L PREROUTING -n | grep <external_port>
 ```
 
-**8. ARP-таблица.**
-
-Посмотри, что скажет Малинка:
+### Шаг 3. Проверить socat на Малинке
 
 ```bash
-ip neigh show dev eth0
+systemctl status socat-<имя> --no-pager
+ss -tlnp | grep <vpn_port>
 ```
 
-Если `192.168.50.2 FAILED` — не приходят ARP-ответы. Смотри пункты
-3, 4, 6.
-
-## VPN не поднимается
-
-### Симптом
-
-```
-$ systemctl status openvpn-client@client
-● openvpn-client@client.service - OpenVPN connection to client
-   Active: activating (auto-restart) (Result: exit-code)
-```
-
-### Диагностика
+### Шаг 4. Проверить доступ с внешнего сервера до Малинки
 
 ```bash
-sudo journalctl -u openvpn-client@client -n 100 --no-pager
+ping -c2 10.8.0.2
+nc -zv 10.8.0.2 <vpn_port>
 ```
 
-### Частые ошибки
-
-**`Cannot open TUN/TAP dev /dev/net/tun: No such file or directory`**
-
-Модуль tun не загружен:
+### Шаг 5. Проверить доступ с Малинки до целевого сервиса
 
 ```bash
-sudo modprobe tun
-echo "tun" | sudo tee /etc/modules-load.d/tun.conf
-sudo systemctl restart openvpn-client@client
+nc -zv <dest_ip> <dest_port>
 ```
 
-**`TLS Error: TLS key negotiation failed`**
+Какая-то из пяти проверок упадёт — там и проблема.
 
-- Часы разъехались. Проверь: `date`. Синхронизируй:
-  ```bash
-  sudo timedatectl set-ntp true
-  ```
-- Сертификаты не совпадают. Проверь, что `ca.crt` и `ta.key` — с того
-  же сервера.
+## Порт снаружи filtered, а не open
 
-**`Connection refused`**
+Причины по вероятности.
 
-- OpenVPN-сервер не запущен. Зайди на внешний сервер:
-  ```bash
-  ssh root@95.163.232.136 "systemctl status openvpn-server@server"
-  ```
-- Firewall блокирует UDP/1194:
-  ```bash
-  ssh root@95.163.232.136 "ufw status | grep 1194"
-  ```
+### Причина 1. Забыт MASQUERADE
 
-**`RESOLVE: Cannot resolve host address`**
-
-В клиентском конфиге неправильно указан `remote`. Проверь
-`/etc/openvpn/client/client.conf`.
-
-## socat не запускается
-
-### Симптом
-
-```
-$ systemctl status socat@webapp
-● socat@webapp.service - morozovka-bridge socat forwarder (webapp)
-   Active: failed (Result: exit-code)
-```
-
-### Диагностика
+Проверь:
 
 ```bash
-sudo journalctl -u socat@webapp -n 50 --no-pager
-cat /etc/vuz-bridge/services/webapp.env
+iptables -t nat -L POSTROUTING -n | grep <vpn_port>
 ```
 
-### Частые ошибки
-
-**`EADDRINUSE` — адрес занят**
-
-Порт `VPN_PORT` уже используется. Проверь:
+Если пусто — добавь:
 
 ```bash
-sudo ss -tlnp | grep 8081
+iptables -t nat -A POSTROUTING -o tun0 -p tcp --dport <vpn_port> -j MASQUERADE
+netfilter-persistent save
 ```
 
-Либо другой socat, либо что-то ещё. Если это старый socat — убей:
+### Причина 2. Политика INPUT = DROP
 
 ```bash
-sudo systemctl stop socat@webapp
+iptables -L INPUT -n | head -5
 ```
 
-**`Cannot assign requested address`**
-
-`PI_VPN_IP` (`10.8.0.2`) не существует, потому что VPN не поднят.
-Сначала подними VPN:
+Если `policy DROP`, добавь:
 
 ```bash
-sudo systemctl status openvpn-client@client
+iptables -I INPUT 1 -p tcp --dport <external_port> -j ACCEPT
+netfilter-persistent save
 ```
 
-**`socat: command not found`**
+### Причина 3. ufw блокирует
 
-socat не установлен:
+Проверь `ufw status` и добавь правило:
 
 ```bash
-sudo apt install socat
+ufw allow <external_port>/tcp
 ```
 
-## Nginx отдаёт 502
+## socat уходит в бесконечный рестарт
 
-### Симптом
+Симптом в `journalctl`:
+
+```
+E bind(5, {AF=2 10.8.0.2:<vpn_port>}, 16): Address already in use
+```
+
+Причина: порт `vpn_port` уже занят другим процессом.
+
+Лечение:
 
 ```bash
-$ curl -I http://95.163.232.136:9654/
-HTTP/1.1 502 Bad Gateway
+sudo fuser -k <vpn_port>/tcp
+sudo pkill -f "socat.*<vpn_port>"
+sleep 1
+sudo ss -tlnp | grep <vpn_port> || echo "свободен"
+sudo systemctl restart socat-<имя>
 ```
 
-### Причины
+В юните уже стоит `ExecStartPre=-/usr/bin/fuser -k <vpn_port>/tcp`, что должно решать проблему автоматически.
 
-Nginx не может достучаться до upstream (`10.8.0.2:8081`).
+## Веб-морда возвращает 500 на /api/state
 
-### Диагностика
-
-1. **VPN работает?**
-
-   На внешнем сервере:
-   ```bash
-   ping -c2 10.8.0.2
-   ```
-
-2. **socat слушает?**
-
-   На Малинке:
-   ```bash
-   sudo ss -tlnp | grep 8081
-   ```
-
-3. **Локальный сервер доступен?**
-
-   На Малинке:
-   ```bash
-   nc -zv 192.168.50.2 9999
-   ```
-
-4. **Логи Nginx на внешнем сервере:**
-
-   ```bash
-   ssh root@95.163.232.136 "tail -50 /var/log/nginx/error.log"
-   ```
-
-### Решения
-
-- Если VPN не работает — перезапусти OpenVPN.
-- Если socat не слушает — `systemctl restart socat@webapp`.
-- Если локальный сервер недоступен — проблема в нём.
-
-## Внешний порт закрыт
-
-### Симптом
+Проверь лог:
 
 ```bash
-$ nc -zv 95.163.232.136 9654
-nc: connect to 95.163.232.136 port 9654 (tcp) failed: Connection refused
+sudo journalctl -u bridge-webui -n 30 --no-pager
 ```
 
-### Причины
+Частые причины:
 
-**1. Nginx не слушает.**
+- **SSH к внешнему не работает:** `ssh root@10.8.0.1 hostname` с Малинки.
+- **iptables не установлен на внешнем:** проверь.
+- **Ошибка парсинга вывода iptables:** в новых версиях формат может отличаться, `-m tcp` в выводе.
+
+## Хост в мониторинге всегда offline
+
+Проверь на сервере 3:
 
 ```bash
-ssh root@95.163.232.136 "ss -tlnp | grep 9654"
+sudo ssh -o BatchMode=yes root@<host> hostname
 ```
 
-Если пусто — конфиг Nginx не создан. Запусти:
+Если пароль спрашивает — ключ не установлен. Положи:
 
 ```bash
-cd ~/morozovka-bridge
-sudo ./scripts/add-service.sh
+ssh-copy-id -i /root/.ssh/id_ed25519.pub root@<host>
 ```
 
-**2. Firewall блокирует.**
+Если `Connection refused` — sshd на хосте не запущен:
 
 ```bash
-ssh root@95.163.232.136 "ufw status | grep 9654"
+# На удалённом хосте
+sudo systemctl enable --now sshd
 ```
 
-Если нет — открой:
+## Метрики приходят с запятыми вместо точек
+
+Признак: `json parse error: Expecting property name enclosed in double quotes`.
+
+Причина: русская локаль на сервере.
+
+Лечение — в `collector.sh` уже стоит `export LC_ALL=C` в начале. Если после обновления проблема осталась — проверь, что файл сохранён на всех серверах.
+
+## Полезные команды для диагностики
 
 ```bash
-ssh root@95.163.232.136 "ufw allow 9654/tcp"
+# Открытые порты
+ss -tlnp
+
+# Все DNAT-правила
+iptables -t nat -L PREROUTING -n -v
+
+# Все правила FORWARD
+iptables -L FORWARD -n -v
+
+# Все правила MASQUERADE
+iptables -t nat -L POSTROUTING -n -v
+
+# Активные соединения
+ss -tnp
+
+# Логи OpenVPN
+journalctl -u openvpn-client@client -n 50       # на Малинке
+journalctl -u openvpn-server@server -n 50       # на внешнем
+
+# Пинг через туннель
+ping -c3 10.8.0.1                               # с Малинки
+ping -c3 10.8.0.2                               # с внешнего
+
+# Логи веб-морды
+journalctl -u bridge-webui -n 50
+
+# Логи конкретного socat-сервиса
+journalctl -u socat-<имя> -n 50
 ```
-
-**3. Провайдер внешнего сервера блокирует.**
-
-Некоторые провайдеры блокируют нестандартные порты. Проверь:
-
-```bash
-ssh root@95.163.232.136 "ss -tlnp | grep 9654"
-# Если тут есть, а снаружи нет — блокирует провайдер.
-```
-
-Обойди: используй порт 443 или 80.
-
-## Сервис не отвечает
-
-### Симптом
-
-```bash
-$ curl -I http://95.163.232.136:9654/
-curl: (52) Empty reply from server
-```
-
-или код `5xx`.
-
-### Диагностика
-
-Пройди цепочку вручную:
-
-```bash
-# 1. Сервис на внутреннем сервере
-ssh user@192.168.50.2 "curl -I http://localhost:9999/"
-
-# 2. Порт слушает?
-ssh user@192.168.50.2 "ss -tlnp | grep 9999"
-# Должно быть 0.0.0.0:9999, не 127.0.0.1:9999
-
-# 3. С Малинки
-curl -I http://192.168.50.2:9999/
-
-# 4. С Малинки через VPN
-curl -I http://10.8.0.2:8081/
-
-# 5. С внешнего сервера через VPN
-ssh root@95.163.232.136 "curl -I http://10.8.0.2:8081/"
-```
-
-### Что проверять
-
-- Сервис **слушает 0.0.0.0**, а не `127.0.0.1`. Если только
-  `127.0.0.1` — правь конфиг сервиса.
-- Firewall на внутреннем сервере:
-  ```bash
-  sudo iptables -L
-  sudo ufw status
-  ```
-
-## Веб-морда не стартует
-
-### Симптом
-
-```bash
-$ systemctl status morozovka-web
-● morozovka-web.service - morozovka-bridge Web UI
-   Active: failed (Result: exit-code)
-```
-
-### Диагностика
-
-```bash
-sudo journalctl -u morozovka-web -n 100 --no-pager
-```
-
-### Частые ошибки
-
-**`ModuleNotFoundError: No module named 'web'`**
-
-`WorkingDirectory` в юните неправильный. Проверь
-`/etc/systemd/system/morozovka-web.service`:
-
-```
-WorkingDirectory=/opt/morozovka-bridge
-```
-
-**`WEB_SECRET не задан`**
-
-Добавь в `config.env`:
-
-```bash
-WEB_SECRET=$(openssl rand -hex 32)
-```
-
-Или запусти `install-web.sh` заново.
-
-**`Address already in use`**
-
-Порт 5000 занят. Проверь:
-
-```bash
-sudo ss -tlnp | grep 5000
-```
-
-Или измени `WEB_PORT` в `config.env`.
-
-**`sqlite3.OperationalError: unable to open database file`**
-
-Права на файл БД. Проверь:
-
-```bash
-ls -la /opt/morozovka-bridge/web/
-```
-
-Пользователь `root` (в юните `User=root`) должен иметь права на запись.
-
-**`ImportError: cannot import name 'X' from 'bcrypt'`**
-
-Старая версия `passlib` в `.venv`. Пересоздай:
-
-```bash
-sudo rm -rf /opt/morozovka-bridge/web/.venv
-sudo ./install-web.sh
-```
-
-## Забыл пароль админа
-
-```bash
-cd /opt/morozovka-bridge
-./web/.venv/bin/python -m web.manage set-password admin
-# Новый пароль: ****
-```
-
-Если у тебя нет доступа к shell Малинки — только через восстановление
-из бэкапа.
-
-## Ошибки Python
-
-### `pip: command not found`
-
-```bash
-sudo apt install python3-pip python3-venv
-```
-
-### `error: externally-managed-environment`
-
-Ubuntu 23.04+ запрещает `pip install` вне venv. Проект использует venv
-— эта ошибка означает, что ты пытаешься ставить глобально. Не делай так,
-используй `install-web.sh`.
-
-### `ModuleNotFoundError: No module named 'sqlmodel'`
-
-Зависимости не установлены. Пересоздай venv:
-
-```bash
-sudo rm -rf /opt/morozovka-bridge/web/.venv
-sudo ./install-web.sh
-```
-
-## Логи и где их смотреть
-
-| Компонент | Где смотреть |
-|---|---|
-| OpenVPN-клиент | `journalctl -u openvpn-client@client -f` |
-| OpenVPN-сервер | `ssh ext "journalctl -u openvpn-server@server -f"` |
-| socat | `journalctl -u socat@<имя> -f` |
-| Nginx | `ssh ext "tail -f /var/log/nginx/error.log"` |
-| Веб-морда | `journalctl -u morozovka-web -f` |
-| Статус VPN на сервере | `ssh ext "cat /var/log/openvpn/openvpn-status.log"` |
-
-## Полный сброс
-
-Если ничего не помогает — снеси и поставь заново:
-
-```bash
-cd ~/morozovka-bridge
-sudo ./uninstall.sh
-
-# Проверь, что удалилось:
-ls /etc/openvpn/
-ls /etc/nginx/sites-enabled/
-ls /etc/systemd/system/ | grep -E "socat|morozovka"
-
-# Если что-то осталось — удали руками.
-
-# Переустанови:
-sudo ./install.sh
-sudo ./install-web.sh
-```
-
-БД веб-морды при этом сохранится (`/opt/morozovka-bridge/web/morozovka.db`),
-если только не удалишь её вручную.
 
 ## Что читать дальше
 
-- **[Тестирование](Тестирование)** — автоматическая диагностика.
-- **[FAQ](FAQ)** — частые вопросы.
-
----
-
-I use arch BTW.
+- [Порядок работы](Порядок-работы)
+- [Справочник](Справочник)
